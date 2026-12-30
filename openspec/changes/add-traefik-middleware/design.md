@@ -30,10 +30,14 @@ catalogue; its only local content on failure is `502 Bad Gateway`.
   `retryInterval` (1s) instead of `refreshInterval`; the first request after the
   interval triggers a fetch. After the first success it switches to the refresh
   interval.
-- **Timeouts.** `http.Client.Timeout` (default 40s) covers the engine's
-  intentional 1–4s (up to 24s) reply delay. The transport's `DialContext` and
-  `TLSHandshakeTimeout` use `connectTimeout` (default 2s), so a dead or
-  blackholed address fails fast without cutting delayed trap replies.
+- **Timeouts.** `http.Client.Timeout` and the trap-path call context (default
+  40s) cover the engine's intentional 1–4s (up to 24s) reply delay. The
+  transport's `DialContext` and `TLSHandshakeTimeout` use `connectTimeout`
+  (default 2s), so a dead or blackholed address fails fast without cutting
+  delayed trap replies. `fetchPaths` uses its own `pathsTimeout` (default 2s):
+  the admin API never delays replies, and `ensureFresh` runs that fetch inside a
+  visitor request, so a hanging admin port must not hold normal traffic for 40s
+  or repeat that wait every `retryInterval`.
 - **Failure mode.** Any error building or sending the engine request returns
   plain `502` for a trap path. The application never receives trap paths, and
   the plugin never fabricates `.env`/`.git` content that could expose the trap.

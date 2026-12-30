@@ -52,6 +52,7 @@ excludePaths: ['/healthz'] # exact or "/prefix/*"
 mazeEntry: /_admin # default: engine mount "admin"
 engineTimeout: 40s # above the engine's 24s maximum intentional delay
 connectTimeout: 2s # dead-engine detection (TCP connect/TLS handshake)
+pathsTimeout: 2s # GET /api/trap-paths; admin API never delays on purpose
 refreshInterval: 5m
 retryInterval: 1s # retry while no trap regex is known yet
 disableForwardedHeaders: false # use right-most X-Forwarded-For
@@ -78,6 +79,9 @@ Notes:
 - `engineTimeout` must cover the engine's intentional reply delay (1–4s by
   default, up to 24s). `connectTimeout` bounds only connection setup, so a dead
   engine is detected in seconds without shortening the reply budget.
+- `pathsTimeout` (default 2s) separately bounds the `/api/trap-paths` fetch. The
+  admin API does not delay replies, so a hanging admin port cannot hold a
+  visitor's request for `engineTimeout` (40s).
 - The middleware is a proxy layer, not a substitute for the engine: the maze,
   canaries and classification all come from agent-trap.
 
@@ -92,7 +96,7 @@ experimental:
   plugins:
     agenttrap:
       moduleName: github.com/tilllt/agent-trap-traefik
-      version: v0.1.1
+      version: v0.1.2
 ```
 
 Static (local development; clone this repository into

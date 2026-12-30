@@ -109,7 +109,11 @@ The middleware SHALL default `engineTimeout` to 40 seconds, above the engine's
 maximum intentional reply delay of 24 seconds, so delayed trap responses are not
 cut off. It SHALL bound connection establishment separately with
 `connectTimeout` (default 2 seconds) so a dead or unreachable engine is detected
-without shortening the reply budget.
+without shortening the reply budget. The `/api/trap-paths` admin fetch SHALL
+have its own short timeout (`pathsTimeout`, default 2 seconds) independent of
+`engineTimeout`, because the admin API never delays replies intentionally; a
+hanging admin port SHALL NOT hold a normal visitor request for the long engine
+reply timeout.
 
 #### Scenario: Delayed engine reply is not cut off
 
@@ -125,6 +129,14 @@ without shortening the reply budget.
 - **WHEN** a client requests a trap path
 - **THEN** the middleware returns its fallback after the connection attempt
   fails, not after the full engine reply timeout
+
+#### Scenario: Hanging admin port does not delay normal requests
+
+- **GIVEN** an admin URL that accepts connections but never answers, and a
+  `pathsTimeout` much shorter than `engineTimeout`
+- **WHEN** a client requests a normal path and the refresh/retry fetch is due
+- **THEN** the fetch is abandoned after `pathsTimeout` and the request reaches
+  the application without waiting for `engineTimeout`
 
 ### Requirement: Engine failure fallback is a plain error, not a fake find
 

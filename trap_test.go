@@ -472,6 +472,7 @@ func TestConfigValidation(t *testing.T) {
 		{"bad regex", &Config{TrapRegex: "("}, false},
 		{"bad timeout", &Config{TrapRegex: "/x", EngineTimeout: "soon"}, false},
 		{"bad connect timeout", &Config{TrapRegex: "/x", ConnectTimeout: "soon"}, false},
+		{"bad paths timeout", &Config{TrapRegex: "/x", PathsTimeout: "0s"}, false},
 		{"bad retry interval", &Config{TrapRegex: "/x", RetryInterval: "0s"}, false},
 		{"bad refresh", &Config{TrapRegex: "/x", RefreshInterval: "0s"}, false},
 		{"negative threshold", &Config{TrapRegex: "/x", EscalateAfter: -1}, false},
@@ -502,6 +503,9 @@ func TestTimeoutDefaultsCoverEngineDelay(t *testing.T) {
 	if p.connect != 2*time.Second {
 		t.Fatalf("default connect timeout = %v, want 2s", p.connect)
 	}
+	if p.pathsTimeout != 2*time.Second {
+		t.Fatalf("default paths timeout = %v, want 2s", p.pathsTimeout)
+	}
 	if p.retry != time.Second {
 		t.Fatalf("default retry interval = %v, want 1s", p.retry)
 	}
@@ -511,10 +515,50 @@ func TestTimeoutDefaultsCoverEngineDelay(t *testing.T) {
 		TrapRegex:      `^/\.env$`,
 		EngineTimeout:  "35s",
 		ConnectTimeout: "750ms",
+		PathsTimeout:   "150ms",
 		RetryInterval:  "250ms",
 	}, next).(*plugin)
-	if p.timeout != 35*time.Second || p.connect != 750*time.Millisecond || p.retry != 250*time.Millisecond {
-		t.Fatalf("custom timeouts not applied: %v %v %v", p.timeout, p.connect, p.retry)
+	if p.timeout != 35*time.Second || p.connect != 750*time.Millisecond ||
+		p.pathsTimeout != 150*time.Millisecond || p.retry != 250*time.Millisecond {
+		t.Fatalf("custom timeouts not applied: %v %v %v %v", p.timeout, p.connect, p.pathsTimeout, p.retry)
+	}
+}
+
+func TestHangingAdminPortDoesNotHoldRequests(t *testing.T) {
+	release := make(chan struct{})
+	adm := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		<-release // accepts the connection, never answers
+	}))
+	t.Cleanup(func() {
+		close(release)
+		adm.Close()
+	})
+
+	var originHits int32
+	start := time.Now()
+	h := newMiddleware(t, &Config{
+		EngineAdminURL: adm.URL,
+		EngineTimeout:  "1s",
+		PathsTimeout:   "80ms",
+		RetryInterval:  "40ms",
+		// no trapRegex: while no regex is known, ensureFresh retries at retryInterval
+	}, originOK("origin", &originHits))
+	if init := time.Since(start); init > 500*time.Millisecond {
+		t.Fatalf("New took %v with a hanging admin server; pathsTimeout was not used", init)
+	}
+
+	time.Sleep(50 * time.Millisecond) // let retryInterval pass so the request triggers a fetch
+	reqStart := time.Now()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://app.example/", nil))
+	elapsed := time.Since(reqStart)
+
+	if rec.Body.String() != "origin" {
+		t.Fatalf("normal request = %d %q", rec.Code, rec.Body.String())
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("request waited %v on a hanging admin server (pathsTimeout=80ms); "+
+			"it must not wait for engineTimeout", elapsed)
 	}
 }
 

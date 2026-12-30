@@ -50,6 +50,10 @@ type Config struct {
 	// ConnectTimeout bounds establishing the TCP connection to the engine, so a
 	// dead engine is detected quickly even while EngineTimeout is long. Default 2s.
 	ConnectTimeout string `json:"connectTimeout,omitempty"`
+	// PathsTimeout bounds the GET /api/trap-paths call on the admin port. The
+	// admin API does not delay replies, so this stays short even though
+	// EngineTimeout is long. Default 2s.
+	PathsTimeout string `json:"pathsTimeout,omitempty"`
 	// RefreshInterval is how often the effective trap regex is re-read. Default 5m.
 	RefreshInterval string `json:"refreshInterval,omitempty"`
 	// RetryInterval is how often the regex fetch is retried while no regex is
@@ -90,15 +94,16 @@ type clientState struct {
 }
 
 type plugin struct {
-	next       http.Handler
-	engineURL  *url.URL
-	adminURL   string
-	pathsToken string
-	client     *http.Client
-	timeout    time.Duration
-	connect    time.Duration
-	refresh    time.Duration
-	retry      time.Duration
+	next         http.Handler
+	engineURL    *url.URL
+	adminURL     string
+	pathsToken   string
+	client       *http.Client
+	timeout      time.Duration
+	connect      time.Duration
+	pathsTimeout time.Duration
+	refresh      time.Duration
+	retry        time.Duration
 
 	fallbackRe  *regexp.Regexp
 	excludes    []string
@@ -179,6 +184,14 @@ func New(ctx context.Context, next http.Handler, config *Config, name string) (h
 			return nil, fmt.Errorf("agent-trap: invalid connectTimeout %q", config.ConnectTimeout)
 		}
 		p.connect = d
+	}
+	p.pathsTimeout = 2 * time.Second
+	if config.PathsTimeout != "" {
+		d, err := time.ParseDuration(config.PathsTimeout)
+		if err != nil || d <= 0 {
+			return nil, fmt.Errorf("agent-trap: invalid pathsTimeout %q", config.PathsTimeout)
+		}
+		p.pathsTimeout = d
 	}
 	p.refresh = 5 * time.Minute
 	if config.RefreshInterval != "" {
@@ -364,7 +377,7 @@ func (p *plugin) hasRegex() bool {
 }
 
 func (p *plugin) fetchPaths(ctx context.Context) {
-	reqCtx, cancel := context.WithTimeout(ctx, p.timeout)
+	reqCtx, cancel := context.WithTimeout(ctx, p.pathsTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, p.adminURL+"/api/trap-paths", nil)
 	if err != nil {

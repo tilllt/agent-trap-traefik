@@ -13,8 +13,9 @@
   status/headers/body; never calling `next` for trap paths.
 - [x] 1.4 Plain `502 Bad Gateway` fallback when the engine cannot answer; no
   fabricated decoy content; fail-open for non-trap requests.
-- [x] 1.5 Defaults: `engineTimeout` 40s, `connectTimeout` 2s, `retryInterval`
-  1s; dialer/TLS handshake use the connect timeout.
+- [x] 1.5 Defaults: `engineTimeout` 40s, `connectTimeout` 2s, `pathsTimeout` 2s
+  (separate short `/api/trap-paths` fetch timeout), `retryInterval` 1s;
+  dialer/TLS handshake use the connect timeout.
 - [x] 1.6 Excludes (ACME, `/healthz`, configured), OPTIONS bypass, exempt
   cookies.
 - [x] 1.7 Opt-in escalation with bounded client table, distinct-404 window,
