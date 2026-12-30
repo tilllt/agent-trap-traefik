@@ -96,7 +96,7 @@ experimental:
   plugins:
     agenttrap:
       moduleName: github.com/tilllt/agent-trap-traefik
-      version: v0.2.0
+      version: v0.2.1
 ```
 
 Static (local development; clone this repository into
@@ -257,6 +257,72 @@ Notes:
   agent-trap engine produced `Source agent-trap / Reason agent-trap/ai-agent /
   ban` in `cscli decisions list`.
 - The bridge only creates decisions; a CrowdSec bouncer must consume them.
+
+## Full stack example (`compose.yml`)
+
+The repository root contains a runnable demo stack with all four parts:
+
+```
+client -> Traefik (agenttrap middleware) -> origin app
+              | trap paths
+              v
+         agent-trap engine --signed webhook--> agent-trap-crowdsec --> CrowdSec LAPI
+              |                                                               |
+              +----------- probe app (origin) --------------------------------+
+                                          cscli decisions list
+```
+
+Start it from the repository root (Docker with Compose v2):
+
+```bash
+cp examples/stack/.env.example .env   # replace every change-me value
+docker compose up -d --build
+curl -i http://127.0.0.1:18080/          # 200 ORIGIN HOME
+curl -i http://127.0.0.1:18080/.env      # 200 agent-trap decoy (delayed)
+curl -i http://127.0.0.1:18080/admin     # 200 ORIGIN ADMIN (real route kept)
+curl -i http://127.0.0.1:18080/nope      # 404 from the origin
+docker compose exec crowdsec cscli decisions list
+```
+
+Trigger the full chain with the engine's simulated AI agent:
+
+```bash
+TOKEN=$(grep '^AGENT_TRAP_ADMIN_TOKEN=' .env | cut -d= -f2-)
+docker compose run --rm --no-deps --entrypoint /nodejs/bin/node agent-trap \
+  /app/agent-trap.mjs simulate http://traefik --as agent \
+  --admin-url http://agent-trap:9090 --token "$TOKEN"
+docker compose exec crowdsec cscli decisions list
+```
+
+The last command shows `Source agent-trap`, `Reason agent-trap/ai-agent`,
+`Action ban` for the simulated session (a private Docker client IP).
+
+What runs:
+
+| Service | Image / build | Role |
+| --- | --- | --- |
+| `traefik` | `traefik:v3.8.3` | Reverse proxy; loads this repository as a local plugin (`trap.go`, `.traefik.yml`, `go.mod` mounted read-only) and routes the app with `agenttrap@docker`. Host port `127.0.0.1:18080` by default. |
+| `origin` | `python:3.12-alpine` | Stand-in app (`examples/origin.py`): `/`, `/admin`, `/healthz`, `/api/orders`; everything else 404. |
+| `agent-trap` | `ghcr.io/iam1980/agent-trap:0.6.8` | Engine with `/api/trap-paths`; probes `origin`, moves its maze away from `/admin`, sends the signed webhook. Admin dashboard on `127.0.0.1:19090` (`AGENT_TRAP_ADMIN_TOKEN`). |
+| `agent-trap-crowdsec` | built from `Dockerfile.crowdsec-bridge` | Verifies the webhook and creates the CrowdSec decision. |
+| `crowdsec` | `crowdsecurity/crowdsec:v1.8.3` | LAPI only (`DISABLE_AGENT=true`, `DISABLE_ONLINE_API=true`); registers machine `agent-trap-bridge` with `CROWDSEC_AGENT_PASSWORD` on startup. |
+
+Notes:
+
+- The local plugin mount makes the example work from a checkout even before
+  the Traefik plugin catalog indexes this repo; switch `examples/stack/traefik.yml`
+  to `experimental.plugins` (remote mode) when using a tagged release from the
+  catalog.
+- The demo sets `AGENT_TRAP_CROWDSEC_ALLOW_PRIVATE_IPS=true` because local
+  clients are Docker/RFC1918 addresses; set it to `false` for a public
+  deployment.
+- Default bindings stay on loopback (`STACK_BIND_IP=127.0.0.1`). Set
+  `STACK_BIND_IP=0.0.0.0` or put your own TLS proxy in front when exposing it.
+- No CrowdSec bouncer is included: the stack demonstrates decision creation
+  (`cscli decisions list`). Attach a CrowdSec bouncer (Traefik plugin or
+  firewall) to enforce the bans. Data lives in the named volumes
+  `agent-trap-data`, `crowdsec-db`, `crowdsec-config`.
+- `docker compose down -v` removes the demo data and decisions.
 
 ## Local test
 

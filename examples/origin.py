@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Tiny origin app for the agent-trap Traefik plugin end-to-end test."""
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROUTES = {
@@ -44,4 +45,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    ThreadingHTTPServer(("127.0.0.1", 18081), Handler).serve_forever()
+    host = os.environ.get("ORIGIN_HOST", "127.0.0.1")
+    port = int(os.environ.get("ORIGIN_PORT", "18081"))
+    print(f"origin listening on {host}:{port}", flush=True)
+    ThreadingHTTPServer((host, port), Handler).serve_forever()

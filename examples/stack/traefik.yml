@@ -1,0 +1,18 @@
+entryPoints:
+  web:
+    address: ":80"
+
+providers:
+  docker:
+    exposedByDefault: false
+    network: agent-trap-demo
+
+experimental:
+  localPlugins:
+    agenttrap:
+      moduleName: github.com/tilllt/agent-trap-traefik
+
+log:
+  level: INFO
+
+accessLog: {}

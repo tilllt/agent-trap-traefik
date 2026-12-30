@@ -1,2 +1,4 @@
 /plugins-local/
 coverage.out
+.env
+

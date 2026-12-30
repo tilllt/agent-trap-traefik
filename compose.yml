@@ -1,0 +1,158 @@
+# Full demo stack for agent-trap-traefik:
+#   client -> Traefik (agenttrap middleware) -> origin app
+#                 |                                 ^
+#                 | trap paths                      |
+#                 v                                 |
+#            agent-trap engine --signed webhook--> agent-trap-crowdsec
+#                 |                                      |
+#                 +----------- probe app ------------> CrowdSec LAPI
+#
+# Quick start (from the repository root):
+#   cp examples/stack/.env.example .env          # then replace the secrets in .env
+#   docker compose up -d --build
+#   curl -i http://127.0.0.1:18080/
+#   curl -i http://127.0.0.1:18080/.env
+#   docker compose exec crowdsec cscli decisions list
+#
+# The middleware runs as a Traefik local plugin: trap.go, .traefik.yml and
+# go.mod are mounted read-only into the container, so no catalog release is
+# required. Tighten production deployments (see README): bind Traefik to a
+# public port only behind TLS/your own proxy, remove the admin port bind, and
+# set AGENT_TRAP_CROWDSEC_ALLOW_PRIVATE_IPS=false when clients are public IPs.
+
+services:
+  traefik:
+    image: traefik:v3.8.3
+    restart: unless-stopped
+    command: ["--configFile=/etc/traefik/traefik.yml"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./examples/stack/traefik.yml:/etc/traefik/traefik.yml:ro
+      - ./trap.go:/plugins-local/src/github.com/tilllt/agent-trap-traefik/trap.go:ro
+      - ./.traefik.yml:/plugins-local/src/github.com/tilllt/agent-trap-traefik/.traefik.yml:ro
+      - ./go.mod:/plugins-local/src/github.com/tilllt/agent-trap-traefik/go.mod:ro
+    ports:
+      - "${STACK_BIND_IP:-127.0.0.1}:${STACK_HTTP_PORT:-18080}:80"
+    depends_on:
+      origin:
+        condition: service_healthy
+      agent-trap:
+        condition: service_healthy
+    networks: [backend]
+
+  origin:
+    image: python:3.12-alpine
+    restart: unless-stopped
+    command: ["python", "/app/origin.py"]
+    environment:
+      ORIGIN_HOST: 0.0.0.0
+      ORIGIN_PORT: "8080"
+    volumes:
+      - ./examples/origin.py:/app/origin.py:ro
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: agent-trap-demo
+      traefik.http.routers.app.rule: "PathPrefix(`/`)"
+      traefik.http.routers.app.entrypoints: web
+      traefik.http.routers.app.middlewares: agenttrap@docker
+      traefik.http.services.app.loadbalancer.server.port: "8080"
+      traefik.http.middlewares.agenttrap.plugin.agenttrap.engineURL: "http://agent-trap:8080"
+      traefik.http.middlewares.agenttrap.plugin.agenttrap.engineAdminURL: "http://agent-trap:9090"
+      traefik.http.middlewares.agenttrap.plugin.agenttrap.enginePathsToken: "${AGENT_TRAP_PATHS_TOKEN:?copy examples/stack/.env.example to .env and set a paths token}"
+      traefik.http.middlewares.agenttrap.plugin.agenttrap.escalateAfter: "3"
+    networks: [backend]
+
+  agent-trap:
+    image: ghcr.io/iam1980/agent-trap:0.6.8
+    restart: unless-stopped
+    environment:
+      # The engine probes the app through the internal network and moves its
+      # maze to /_admin because the app owns /admin.
+      AGENT_TRAP_APP_URL: http://origin:8080
+      AGENT_TRAP_ADMIN_TOKEN: "${AGENT_TRAP_ADMIN_TOKEN:?copy examples/stack/.env.example to .env and set an admin token}"
+      AGENT_TRAP_PATHS_TOKEN: "${AGENT_TRAP_PATHS_TOKEN:?copy examples/stack/.env.example to .env and set a paths token}"
+      # Optional; if empty the engine generates one in /data.
+      AGENT_TRAP_SECRET: "${AGENT_TRAP_SECRET:-}"
+      # Keep demo probes quick; production defaults are 1000-4000 ms.
+      AGENT_TRAP_DELAY_MIN_MS: "${AGENT_TRAP_DELAY_MIN_MS:-200}"
+      AGENT_TRAP_DELAY_MAX_MS: "${AGENT_TRAP_DELAY_MAX_MS:-600}"
+      AGENT_TRAP_WEBHOOK_URL: http://agent-trap-crowdsec:8099/hook
+      AGENT_TRAP_WEBHOOK_SECRET: "${AGENT_TRAP_CROWDSEC_WEBHOOK_SECRET:?copy examples/stack/.env.example to .env and set the webhook secret}"
+    volumes:
+      - agent-trap-data:/data
+    ports:
+      # Optional local dashboard/API; never expose this publicly.
+      - "${STACK_BIND_IP:-127.0.0.1}:${STACK_ADMIN_PORT:-19090}:9090"
+    depends_on:
+      origin:
+        condition: service_healthy
+      agent-trap-crowdsec:
+        condition: service_started
+    networks: [backend]
+
+  agent-trap-crowdsec:
+    build:
+      context: .
+      dockerfile: Dockerfile.crowdsec-bridge
+    image: agent-trap-crowdsec:0.2.0
+    restart: unless-stopped
+    environment:
+      AGENT_TRAP_CROWDSEC_LISTEN: 0.0.0.0:8099
+      AGENT_TRAP_CROWDSEC_LAPI_URL: http://crowdsec:8080
+      AGENT_TRAP_CROWDSEC_MACHINE_ID: agent-trap-bridge
+      AGENT_TRAP_CROWDSEC_PASSWORD: "${CROWDSEC_AGENT_PASSWORD:?copy examples/stack/.env.example to .env and set a CrowdSec agent password}"
+      AGENT_TRAP_CROWDSEC_WEBHOOK_SECRET: "${AGENT_TRAP_CROWDSEC_WEBHOOK_SECRET:?copy examples/stack/.env.example to .env and set the webhook secret}"
+      AGENT_TRAP_CROWDSEC_CATEGORIES: ai-agent
+      AGENT_TRAP_CROWDSEC_MIN_CONFIDENCE: medium
+      AGENT_TRAP_CROWDSEC_TYPE: ban
+      AGENT_TRAP_CROWDSEC_DURATION: 4h
+      AGENT_TRAP_CROWDSEC_DEDUPE: 5m
+      AGENT_TRAP_CROWDSEC_DRY_RUN: "${AGENT_TRAP_CROWDSEC_DRY_RUN:-false}"
+      # Local demo: clients come from Docker/loopback addresses. Set false
+      # when real public visitors reach the stack (recommended).
+      AGENT_TRAP_CROWDSEC_ALLOW_PRIVATE_IPS: "${AGENT_TRAP_CROWDSEC_ALLOW_PRIVATE_IPS:-true}"
+    depends_on:
+      crowdsec:
+        condition: service_healthy
+    networks: [backend]
+
+  crowdsec:
+    image: crowdsecurity/crowdsec:v1.8.3
+    restart: unless-stopped
+    environment:
+      # LAPI only; no log acquisition and no central API registration.
+      DISABLE_AGENT: "true"
+      DISABLE_ONLINE_API: "true"
+      CUSTOM_HOSTNAME: crowdsec
+      # The image registers this machine itself on startup; the bridge uses
+      # the same credentials.
+      AGENT_USERNAME: agent-trap-bridge
+      AGENT_PASSWORD: "${CROWDSEC_AGENT_PASSWORD:?copy examples/stack/.env.example to .env and set a CrowdSec agent password}"
+    volumes:
+      - crowdsec-db:/var/lib/crowdsec/data
+      - crowdsec-config:/etc/crowdsec
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    networks: [backend]
+
+networks:
+  backend:
+    name: agent-trap-demo
+
+volumes:
+  agent-trap-data:
+  crowdsec-db:
+  crowdsec-config:
