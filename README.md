@@ -1,0 +1,204 @@
+# agent-trap-traefik
+
+A Traefik v3 middleware plugin (Go, Yaegi v2) that puts an
+[agent-trap](https://github.com/iam1980/agent-trap) engine in front of any
+routed service.
+
+- Requests whose path matches the engine's **effective** trap set are forwarded
+  to the engine's trap port and the engine's response is returned; the
+  application never sees them.
+- Everything else passes through untouched.
+- The effective trap regex is read from the engine's admin API
+  (`GET /api/trap-paths`), so paths the engine's app probe (or `appRoutes`)
+  removed are never trapped by the middleware either.
+- If the engine is unreachable, trap paths get a plain `502 Bad Gateway`
+  (no fabricated credentials, no embedded decoy content), and normal requests
+  keep working.
+- Optional client escalation (off by default): after a number of distinct 404
+  responses within a window, that client is held and sees the engine's maze
+  entry instead of the application.
+
+Requires Traefik >= 3.8 (Yaegi v2, selected with `runtimeVersion: v2` in
+`.traefik.yml`). Verified with Traefik 3.8.3 and agent-trap 0.6.7 plus the
+`/api/trap-paths` addition. Without that endpoint, use the `trapRegex` fallback
+(the regex from `agent-trap snippet traefik`).
+
+## The collision question
+
+Traefik does not know your application's routes: its API only exposes router
+rules (`Host()`, `PathPrefix()`) and service URLs, not the route table the app
+serves. The plugin therefore does **not** read paths from Traefik. Instead:
+
+1. the engine checks its trap patterns against `appRoutes` at startup and
+   refuses to start on an overlap;
+2. with `AGENT_TRAP_APP_URL` (or `AGENT_TRAP_UPSTREAM`) the engine probes the
+   app and drops every trap path the app answers with anything but 404/410,
+   moving the maze mounts to `/_...` when the app owns `/admin` etc.;
+3. the plugin reads exactly that effective set from `GET /api/trap-paths` and
+   refreshes it every `refreshInterval`;
+4. `excludePaths` in the middleware always win (defaults: ACME
+   `/.well-known/acme-challenge/*` and `/healthz`).
+
+See `openspec/specs/traefik-middleware/spec.md` for the plugin's requirements.
+
+## Configuration
+
+```yaml
+engineURL: http://agent-trap:8080 # trap port
+engineAdminURL: http://agent-trap:9090 # admin port; reads the effective regex
+enginePathsToken: <paths token> # AGENT_TRAP_PATHS_TOKEN on the engine
+trapRegex: '...' # fallback, from `agent-trap snippet traefik`
+excludePaths: ['/healthz'] # exact or "/prefix/*"
+mazeEntry: /_admin # default: engine mount "admin"
+engineTimeout: 40s # above the engine's 24s maximum intentional delay
+connectTimeout: 2s # dead-engine detection (TCP connect/TLS handshake)
+refreshInterval: 5m
+retryInterval: 1s # retry while no trap regex is known yet
+disableForwardedHeaders: false # use right-most X-Forwarded-For
+escalateAfter: 0 # 0 = off
+escalateWindow: 10m
+holdFor: 30m
+exemptCookies: ['session'] # never escalate these sessions
+maxSessions: 10000
+maxInFlight: 128
+maxRequestBody: 1048576
+```
+
+Notes:
+
+- `enginePathsToken` should be the engine's **paths token**
+  (`AGENT_TRAP_PATHS_TOKEN`): it may only read `GET /api/trap-paths`, not
+  sessions or captured data. The engine's admin or hub token also works.
+- Without `engineAdminURL` the middleware only knows `trapRegex`; copy it from
+  the engine's `agent-trap snippet traefik` output and refresh it yourself when
+  the engine's paths change.
+- If the engine is down when Traefik starts and no `trapRegex` is configured,
+  the middleware retries the path fetch every `retryInterval` on incoming
+  requests until the first success, then switches to `refreshInterval`.
+- `engineTimeout` must cover the engine's intentional reply delay (1–4s by
+  default, up to 24s). `connectTimeout` bounds only connection setup, so a dead
+  engine is detected in seconds without shortening the reply budget.
+- The middleware is a proxy layer, not a substitute for the engine: the maze,
+  canaries and classification all come from agent-trap.
+
+## Traefik configuration
+
+Static (published module, e.g. from the Traefik plugin catalog or Go module
+proxy; `version` is a git tag of this repository):
+
+```yaml
+experimental:
+  plugins:
+    agenttrap:
+      moduleName: github.com/tilllt/agent-trap-traefik
+      version: v0.1.0
+```
+
+Static (local development; clone this repository into
+`./plugins-local/src/github.com/tilllt/agent-trap-traefik`):
+
+```yaml
+experimental:
+  localPlugins:
+    agenttrap:
+      moduleName: github.com/tilllt/agent-trap-traefik
+```
+
+Dynamic (attach to every router of a service):
+
+```yaml
+http:
+  middlewares:
+    agenttrap:
+      plugin:
+        agenttrap:
+          engineURL: http://agent-trap:8080
+          engineAdminURL: http://agent-trap:9090
+          enginePathsToken: <token>
+          escalateAfter: 0
+
+  routers:
+    app:
+      rule: Host(`app.example`)
+      service: app
+      middlewares: [agenttrap]
+```
+
+The same middleware can be attached to many routers or set as an entryPoint
+default middleware. It is also the middleware equivalent of the zero-code
+router snippet from `agent-trap snippet traefik`, which remains the better
+choice if only path decoys are wanted and no state is needed.
+
+## Engine setup
+
+Give the engine the real app URL so its probe can drop colliding paths, and give
+the proxy its own token:
+
+```yaml
+agent-trap:
+  environment:
+    AGENT_TRAP_APP_URL: http://app:3000
+    AGENT_TRAP_PATHS_TOKEN: <token for GET /api/trap-paths only>
+    AGENT_TRAP_ADMIN_TOKEN: <token for the dashboard and admin API>
+    AGENT_TRAP_SECRET: <secret>
+  # volumes: agent-trap-data:/data
+```
+
+`GET /api/trap-paths` is part of agent-trap's admin API (PR
+[#2](https://github.com/iam1980/agent-trap/pull/2) or a later release). With an
+older engine, configure `trapRegex` instead of `engineAdminURL`.
+
+One engine can serve many hosts; its effective path set is global. If two apps
+need different trap path sets (different real routes), run one engine per app
+and point each middleware at its engine.
+
+## Local test
+
+`examples/` contains the setup used for the end-to-end verification (origin
+app, real engine, Traefik with the local plugin). Start an origin on
+`127.0.0.1:18081`, the engine on trap `18080` / admin `19090` with
+`AGENT_TRAP_APP_URL=http://127.0.0.1:18081`, copy `go.mod`, `.traefik.yml` and
+`trap.go` to `plugins-local/src/github.com/tilllt/agent-trap-traefik`, and run
+`traefik --configfile=examples/traefik.yml` from the repository root. Verified
+results (engine delay set to 1.5–2.5 s):
+
+| Request (Traefik :18000)                 | Answer                                                                                     |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `/`                                      | origin home                                                                                |
+| `/admin`                                 | origin admin — the engine probed the app, left `/admin` to it, moved the maze to `/_admin` |
+| `/healthz`                               | origin health (middleware exclude)                                                         |
+| `/.well-known/acme-challenge/t`          | origin 404 (middleware exclude)                                                            |
+| `/.env`, `/wp-login.php`, `/.git/config` | engine decoy; origin log unchanged                                                         |
+| after stopping the engine: `/.env`       | plain `502 Bad Gateway` from the middleware                                                |
+| after stopping the engine: `/`           | origin home                                                                                |
+
+Escalation (`escalateAfter: 3`, entry point `:18001`): three distinct 404 paths
+from one client are answered by the origin, the fourth request is rewritten to
+the engine's `/_admin` maze entry; `/api/orders` in `excludePaths` still reaches
+the origin.
+
+Delayed engine replies: with the engine's delay at 1.5–2.5 s, `/.env` was
+answered by the engine in about 2 s instead of hitting the fallback (the old
+2 s timeout would have cut it off). Engine started after Traefik: with the
+engine down at startup and no `trapRegex`, requests passed to the origin until
+the engine came up; the first request after the 1 s retry interval fetched the
+regex and trapped `/.env`.
+
+## Tests
+
+```bash
+go vet ./...
+go test -race ./...
+```
+
+## Limitations
+
+- Yaegi plugin code runs inside the Traefik process; keep the module pinned and
+  audit changes. Yaegi v2 adds guardrails but is not a sandbox.
+- The middleware does not call the engine's `observe()` for real-route traffic,
+  so canary reuse on real routes is only visible in agent-trap itself (or its
+  SIEM exports).
+- Held clients are rewritten to one maze entry path; the original path is not
+  passed on to the engine.
+
+License: Apache-2.0.

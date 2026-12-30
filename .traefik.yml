@@ -1,0 +1,8 @@
+displayName: Agent Trap
+type: middleware
+import: github.com/tilllt/agent-trap-traefik
+summary: Answer scanner and AI-agent probes with an agent-trap engine
+runtimeVersion: v2
+testData:
+  engineURL: http://127.0.0.1:1
+  trapRegex: '^(?:/\.env)/?$'

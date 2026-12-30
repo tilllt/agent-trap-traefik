@@ -1,0 +1,23 @@
+# Traefik 3.8 static configuration for the local-plugin end-to-end test.
+# Run from the repository root (so ./plugins-local resolves).
+entryPoints:
+  web:
+    address: 127.0.0.1:18000
+  # Same setup behind a second entry point for the escalation test.
+  web2:
+    address: 127.0.0.1:18001
+
+log:
+  level: INFO
+
+accessLog: {}
+
+experimental:
+  localPlugins:
+    agenttrap:
+      moduleName: github.com/tilllt/agent-trap-traefik
+
+providers:
+  file:
+    filename: examples/dynamic.yml
+    watch: true

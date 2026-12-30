@@ -1,0 +1,44 @@
+http:
+  routers:
+    app:
+      rule: PathPrefix(`/`)
+      entryPoints: [web]
+      service: app
+      middlewares: [agenttrap@file]
+    app-escalate:
+      rule: PathPrefix(`/`)
+      entryPoints: [web2]
+      service: app-escalate
+      middlewares: [agenttrap-escalate@file]
+
+  middlewares:
+    agenttrap:
+      plugin:
+        agenttrap:
+          engineURL: http://127.0.0.1:18080
+          engineAdminURL: http://127.0.0.1:19090
+          enginePathsToken: e2e-paths-token-0123456789 # local test token, not a secret
+          refreshInterval: 15s
+          escalateAfter: 0
+    agenttrap-escalate:
+      plugin:
+        agenttrap:
+          engineURL: http://127.0.0.1:18080
+          engineAdminURL: http://127.0.0.1:19090
+          enginePathsToken: e2e-paths-token-0123456789 # local test token, not a secret
+          refreshInterval: 15s
+          escalateAfter: 3
+          escalateWindow: 2m
+          holdFor: 5m
+          excludePaths:
+            - /api/orders
+
+  services:
+    app:
+      loadBalancer:
+        servers:
+          - url: http://127.0.0.1:18081
+    app-escalate:
+      loadBalancer:
+        servers:
+          - url: http://127.0.0.1:18081
