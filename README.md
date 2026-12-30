@@ -96,7 +96,7 @@ experimental:
   plugins:
     agenttrap:
       moduleName: github.com/tilllt/agent-trap-traefik
-      version: v0.1.2
+      version: v0.2.0
 ```
 
 Static (local development; clone this repository into
@@ -157,6 +157,107 @@ One engine can serve many hosts; its effective path set is global. If two apps
 need different trap path sets (different real routes), run one engine per app
 and point each middleware at its engine.
 
+## CrowdSec trigger (optional)
+
+agent-trap classifies sessions (`ai-agent`, `scanner`, `human`, `crawler`). A
+small companion binary, `agent-trap-crowdsec`, receives the engine's signed
+webhook alerts and creates a CrowdSec decision for classified AI-agent
+sessions, so existing CrowdSec bouncers (Traefik, firewall) enforce it.
+
+```
+agent-trap engine --classified webhook--> agent-trap-crowdsec --POST /v1/alerts--> CrowdSec LAPI --> bouncers
+```
+
+Setup on the CrowdSec host — create a machine that may push decisions (keep
+the generated file private):
+
+```bash
+sudo cscli machines add agent-trap-bridge --auto -f /etc/crowdsec/agent-trap-bridge.yaml
+```
+
+Use `url`, `login` and `password` from that file in the bridge environment. A
+CrowdSec bouncer must already consume LAPI decisions.
+
+Build/run the bridge (Go 1.22, no dependencies):
+
+```bash
+go build -o agent-trap-crowdsec ./cmd/agent-trap-crowdsec
+docker build -f Dockerfile.crowdsec-bridge -t agent-trap-crowdsec .
+```
+
+| Environment variable                            | Default                 | Meaning                                                                 |
+| ----------------------------------------------- | ----------------------- | ----------------------------------------------------------------------- |
+| `AGENT_TRAP_CROWDSEC_LISTEN`                    | `127.0.0.1:8099`        | Listen address for `POST /hook` and `GET /healthz`                      |
+| `AGENT_TRAP_CROWDSEC_LAPI_URL`                  | `http://127.0.0.1:8080` | CrowdSec Local API                                                      |
+| `AGENT_TRAP_CROWDSEC_MACHINE_ID`                | required                | CrowdSec machine login                                                  |
+| `AGENT_TRAP_CROWDSEC_PASSWORD`                  | required                | CrowdSec machine password                                               |
+| `AGENT_TRAP_CROWDSEC_WEBHOOK_SECRET`            | empty                   | Verify `X-Agent-Trap-Signature` (must match the engine's webhook secret) |
+| `AGENT_TRAP_CROWDSEC_CATEGORIES`                | `ai-agent`              | CSV of triggering categories (e.g. `ai-agent,scanner`)                  |
+| `AGENT_TRAP_CROWDSEC_MIN_CONFIDENCE`            | `medium`                | `low`, `medium` or `high`                                               |
+| `AGENT_TRAP_CROWDSEC_TYPE`                      | `ban`                   | CrowdSec decision type (`ban`, `captcha`, ...)                          |
+| `AGENT_TRAP_CROWDSEC_DURATION`                  | `4h`                    | Decision duration                                                        |
+| `AGENT_TRAP_CROWDSEC_DEDUPE`                    | `5m`                    | Suppress repeated decisions per IP for this window                      |
+| `AGENT_TRAP_CROWDSEC_DRY_RUN`                   | `false`                 | Log would-be decisions without calling the Local API                    |
+| `AGENT_TRAP_CROWDSEC_ALLOW_PRIVATE_IPS`         | `false`                 | Allow loopback/private source IPs (only for local tests)               |
+
+On the engine side, point a webhook sink at the bridge. The file config (in
+agent-trap) applies the filter before sending:
+
+```yaml
+server:
+  sinks:
+    - type: webhook
+      url: http://agent-trap-crowdsec:8099/hook
+      secret: <same secret as AGENT_TRAP_CROWDSEC_WEBHOOK_SECRET>
+      rules: [classified]
+      categories: [ai-agent]
+```
+
+Or with engine environment variables
+(`AGENT_TRAP_WEBHOOK_URL=http://agent-trap-crowdsec:8099/hook` and
+`AGENT_TRAP_WEBHOOK_SECRET=...`); the env webhook sends all alert events and the
+bridge ignores the non-matching ones. Start the bridge with
+`AGENT_TRAP_CROWDSEC_DRY_RUN=1` first and check its log.
+
+Example compose service (no public port; LAPI stays private):
+
+```yaml
+services:
+  agent-trap-crowdsec:
+    build:
+      context: .
+      dockerfile: Dockerfile.crowdsec-bridge
+    restart: unless-stopped
+    environment:
+      AGENT_TRAP_CROWDSEC_LAPI_URL: http://crowdsec:8080
+      AGENT_TRAP_CROWDSEC_LISTEN: 0.0.0.0:8099
+      AGENT_TRAP_CROWDSEC_MACHINE_ID: agent-trap-bridge
+      AGENT_TRAP_CROWDSEC_PASSWORD: <from cscli machines add>
+      AGENT_TRAP_CROWDSEC_WEBHOOK_SECRET: <random secret>
+      AGENT_TRAP_CROWDSEC_CATEGORIES: ai-agent
+      AGENT_TRAP_CROWDSEC_DRY_RUN: "true"
+```
+
+Only events with `type: alert`, `alert.rule: classified`, a configured
+category and confidence ≥ minimum trigger. The bridge posts a CrowdSec alert
+with decision origin `agent-trap`, scenario `agent-trap/<category>`, scope `Ip`,
+and the configured type/duration. In `cscli decisions list` this appears as
+`Source: agent-trap`, `Reason: agent-trap/ai-agent`, `Action: ban`. Private and
+loopback IPs are ignored by default; repeated alerts for one IP within the
+dedupe window are skipped; a Local API failure returns `502` and releases the
+dedupe slot so the next delivery can retry.
+
+Notes:
+
+- The trigger fires when the engine classifies a session (medium+ confidence),
+  not on the first probe; a single `/.env` request is usually not enough.
+  `agent-trap simulate --as agent` yields a high-confidence `ai-agent`
+  classification for testing.
+- Verified with CrowdSec 1.8.3: a signed classified alert from a real
+  agent-trap engine produced `Source agent-trap / Reason agent-trap/ai-agent /
+  ban` in `cscli decisions list`.
+- The bridge only creates decisions; a CrowdSec bouncer must consume them.
+
 ## Local test
 
 `examples/` contains the setup used for the end-to-end verification (origin
@@ -195,6 +296,9 @@ regex and trapped `/.env`.
 go vet ./...
 go test -race ./...
 ```
+
+This runs both the middleware tests and the CrowdSec bridge tests (against a
+fake Local API server).
 
 ## Limitations
 

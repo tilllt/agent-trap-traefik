@@ -11,6 +11,9 @@ application alone.
 - `specs/traefik-middleware/spec.md` — middleware requirements (handover,
   pass-through, excludes, effective paths, timeouts, fallback, escalation,
   validation).
+- `specs/crowdsec-trigger/spec.md` — CrowdSec bridge requirements (signed
+  webhook intake, classified-session filtering, Local API decision creation,
+  dedupe, safety).
 
 ## External systems
 
