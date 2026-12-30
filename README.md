@@ -1,5 +1,7 @@
 # agent-trap-traefik
 
+**Quickstart:** [quickstart.md](quickstart.md) — run the full demo stack in a few minutes, or wire the middleware into an existing Traefik.
+
 A Traefik v3 middleware plugin (Go, Yaegi v2) that puts an
 [agent-trap](https://github.com/iam1980/agent-trap) engine in front of any
 routed service.
