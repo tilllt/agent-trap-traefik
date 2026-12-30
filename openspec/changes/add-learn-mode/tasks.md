@@ -8,4 +8,4 @@
       TTL re-check and invalid TTL.
 - [x] Update README and examples (`learn: false` default, `learnTTL: 24h`).
 - [x] Run gofmt, go vet, race tests, openspec validate.
-- [ ] Live check on the flip stack with a fresh path.
+- [x] Live check on the flip stack with a fresh path.
