@@ -656,7 +656,8 @@ func TestLearnModeChecksAppBeforeTrapping(t *testing.T) {
 		LearnTTL:  "1h",
 	}, origin)
 
-	// First /.env request goes to the app, sees 404, and arms the path.
+	// The first request goes to the app, sees 404, and only counts as the first
+	// miss; the path is armed after the second 404.
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://app.example/.env", nil))
 	if rec.Code != http.StatusNotFound || rec.Body.String() != "origin-404" {
@@ -669,13 +670,26 @@ func TestLearnModeChecksAppBeforeTrapping(t *testing.T) {
 		t.Fatalf("engine calls after first request: %d", got)
 	}
 
-	// Second request is trapped.
+	// Second 404 arms the path and still reaches the application.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://app.example/.env", nil))
+	if rec.Code != http.StatusNotFound || rec.Body.String() != "origin-404" {
+		t.Fatalf("second request: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+	if got := atomic.LoadInt32(&originHits); got != 2 {
+		t.Fatalf("origin hits after second request: %d", got)
+	}
+	if got := engine.count(); got != 0 {
+		t.Fatalf("engine calls after second request: %d", got)
+	}
+
+	// Third request is trapped.
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://app.example/.env", nil))
 	if rec.Code != http.StatusOK || rec.Body.String() != "engine-decoy" {
-		t.Fatalf("second request: code=%d body=%q", rec.Code, rec.Body.String())
+		t.Fatalf("third request: code=%d body=%q", rec.Code, rec.Body.String())
 	}
-	if got := atomic.LoadInt32(&originHits); got != 1 {
+	if got := atomic.LoadInt32(&originHits); got != 2 {
 		t.Fatalf("origin hits after armed request: %d", got)
 	}
 	if got := engine.count(); got != 1 {
@@ -693,7 +707,7 @@ func TestLearnModeChecksAppBeforeTrapping(t *testing.T) {
 	if got := engine.count(); got != 1 {
 		t.Fatalf("engine calls after /admin: %d", got)
 	}
-	if got := atomic.LoadInt32(&originHits); got != 3 {
+	if got := atomic.LoadInt32(&originHits); got != 4 {
 		t.Fatalf("origin hits after /admin: %d", got)
 	}
 }
@@ -724,8 +738,13 @@ func TestLearnModeIsMethodSpecific(t *testing.T) {
 	}
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://app.example/admin", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("second GET: code=%d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://app.example/admin", nil))
 	if rec.Code != http.StatusOK || rec.Body.String() != "engine-decoy" {
-		t.Fatalf("second GET: code=%d body=%q", rec.Code, rec.Body.String())
+		t.Fatalf("third GET: code=%d body=%q", rec.Code, rec.Body.String())
 	}
 	for i := 0; i < 2; i++ {
 		rec = httptest.NewRecorder()
@@ -737,7 +756,7 @@ func TestLearnModeIsMethodSpecific(t *testing.T) {
 	if got := engine.count(); got != 1 {
 		t.Fatalf("engine calls: %d", got)
 	}
-	if got := atomic.LoadInt32(&originHits); got != 3 {
+	if got := atomic.LoadInt32(&originHits); got != 4 {
 		t.Fatalf("origin hits: %d", got)
 	}
 }
@@ -769,7 +788,12 @@ func TestLearnModeTTLRechecksPath(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://app.example/.env", nil))
 	if rec.Code != http.StatusNotFound {
-		t.Fatalf("learn request: code=%d", rec.Code)
+		t.Fatalf("first learn request: code=%d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://app.example/.env", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("second learn request: code=%d", rec.Code)
 	}
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://app.example/.env", nil))
@@ -789,7 +813,7 @@ func TestLearnModeTTLRechecksPath(t *testing.T) {
 	if got := engine.count(); got != 1 {
 		t.Fatalf("engine calls: %d", got)
 	}
-	if got := atomic.LoadInt32(&originHits); got != 3 {
+	if got := atomic.LoadInt32(&originHits); got != 4 {
 		t.Fatalf("origin hits: %d", got)
 	}
 }
@@ -807,5 +831,19 @@ func TestLearnTTLValidation(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "learnTTL") {
 			t.Fatalf("learnTTL %q: err=%v", ttl, err)
 		}
+	}
+}
+
+func TestLearnThresholdValidation(t *testing.T) {
+	engine := newEngineStub(t)
+	var hits int32
+	_, err := New(context.Background(), originOK("ok", &hits), &Config{
+		EngineURL:      engine.server.URL,
+		TrapRegex:      `^/\.env$`,
+		Learn:          true,
+		LearnThreshold: -1,
+	}, "agenttrap")
+	if err == nil || !strings.Contains(err.Error(), "learnThreshold") {
+		t.Fatalf("learnThreshold -1: err=%v", err)
 	}
 }

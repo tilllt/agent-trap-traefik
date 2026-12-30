@@ -74,10 +74,14 @@ type Config struct {
 	// escalated (e.g. an authenticated session cookie).
 	ExemptCookies []string `json:"exemptCookies,omitempty"`
 	// Learn arms a trap path only after the application answers 404/410 for
-	// that method and path; anything else marks it app-owned. Default false.
+	// that method and path LearnThreshold times; anything else marks it
+	// app-owned. Default false.
 	Learn bool `json:"learn,omitempty"`
 	// LearnTTL bounds how long a learned path decision is kept. Default 24h.
 	LearnTTL string `json:"learnTTL,omitempty"`
+	// LearnThreshold is how many 404/410 responses a candidate path needs
+	// before it is armed. Default 2; a single response is not enough.
+	LearnThreshold int `json:"learnThreshold,omitempty"`
 
 	// MaxSessions bounds the per-client state table. Default 10000.
 	MaxSessions int `json:"maxSessions,omitempty"`
@@ -110,6 +114,7 @@ const (
 type learnEntry struct {
 	decision pathDecision
 	expires  int64
+	misses   int
 }
 
 const maxLearnedPaths = 4096
@@ -147,10 +152,11 @@ type plugin struct {
 	states  map[string]*clientState
 	nowFunc func() time.Time
 
-	learnOn  bool
-	learnTTL time.Duration
-	learnMu  sync.Mutex
-	learned  map[string]learnEntry
+	learnOn        bool
+	learnTTL       time.Duration
+	learnThreshold int
+	learnMu        sync.Mutex
+	learned        map[string]learnEntry
 }
 
 // New creates the middleware.
@@ -227,6 +233,13 @@ func New(ctx context.Context, next http.Handler, config *Config, name string) (h
 			return nil, fmt.Errorf("agent-trap: invalid learnTTL %q", config.LearnTTL)
 		}
 		p.learnTTL = d
+	}
+	if config.LearnThreshold < 0 {
+		return nil, errors.New("agent-trap: learnThreshold must not be negative")
+	}
+	p.learnThreshold = 2
+	if config.LearnThreshold > 0 {
+		p.learnThreshold = config.LearnThreshold
 	}
 	if p.learnOn {
 		p.learned = make(map[string]learnEntry)
@@ -789,7 +802,28 @@ func (p *plugin) recordLearn(method, path string, status int) {
 	now := p.nowFunc().UnixNano()
 	p.learnMu.Lock()
 	defer p.learnMu.Unlock()
-	if len(p.learned) >= maxLearnedPaths {
+	if decision == pathTrap && p.learnThreshold > 1 {
+		misses := 1
+		if prev, ok := p.learned[key]; ok && prev.expires > now && prev.decision == pathUnknown {
+			misses = prev.misses + 1
+		}
+		if misses < p.learnThreshold {
+			p.storeLearnedLocked(key, now, learnEntry{
+				decision: pathUnknown,
+				expires:  now + int64(p.learnTTL),
+				misses:   misses,
+			})
+			return
+		}
+	}
+	p.storeLearnedLocked(key, now, learnEntry{
+		decision: decision,
+		expires:  now + int64(p.learnTTL),
+	})
+}
+
+func (p *plugin) storeLearnedLocked(key string, now int64, entry learnEntry) {
+	if _, exists := p.learned[key]; !exists && len(p.learned) >= maxLearnedPaths {
 		for k, v := range p.learned {
 			if v.expires <= now {
 				delete(p.learned, k)
@@ -802,10 +836,7 @@ func (p *plugin) recordLearn(method, path string, status int) {
 			}
 		}
 	}
-	p.learned[key] = learnEntry{
-		decision: decision,
-		expires:  now + int64(p.learnTTL),
-	}
+	p.learned[key] = entry
 }
 
 type statusWriter struct {

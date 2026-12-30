@@ -4,20 +4,24 @@
 
 ### Requirement: Learn mode verifies a candidate path against the application
 
-When `learn: true` is configured, the middleware SHALL pass the first request
-for a method and path matching the effective trap regex to the application and
-observe its response status. A `404` or `410` response SHALL mark that path
-missing and arm trapping for later requests; any other status SHALL mark it
-application-owned and keep passing it through. With `learn` omitted or false
-the existing immediate-trap behaviour SHALL remain unchanged.
+With `learn: true`, the middleware SHALL pass requests for a matching method and
+path to the application and observe responses until the path is classified. A
+path SHALL be armed for trapping only after `learnThreshold` (default `2`)
+responses of `404` or `410`; a single such response SHALL NOT arm it. Any other
+status SHALL mark the path app-owned and pass it through. With `learn` omitted
+or false, immediate trapping SHALL remain unchanged.
 
-#### Scenario: Missing path is armed after the first application check
+#### Scenario: Missing path is armed after repeated application checks
 
-- **GIVEN** `learn: true` and a trap path that the application answers with 404
+- **GIVEN** `learn: true`, the default `learnThreshold` and a trap path that
+  the application answers with 404
 - **WHEN** the first request arrives
 - **THEN** the application receives it and answers 404, and the engine is not
   called
-- **WHEN** the next request for that path arrives
+- **WHEN** the second request arrives
+- **THEN** the application receives it again and answers 404, and the path is
+  armed
+- **WHEN** the third request arrives
 - **THEN** it goes to the engine and receives the decoy
 
 #### Scenario: Application-owned path is never trapped
@@ -38,9 +42,23 @@ field.
 #### Scenario: Learning is method-specific
 
 - **GIVEN** `learn: true`, GET `/admin` returns 404, POST `/admin` returns 200
-- **WHEN** GET and POST `/admin` are requested
-- **THEN** GET is armed after the first 404 and POST keeps reaching the
+- **WHEN** GET `/admin` is requested twice
+- **THEN** GET is armed after the second 404 and POST keeps reaching the
   application
+
+#### Scenario: A single 404 does not arm a path
+
+- **GIVEN** `learn: true` with the default threshold, and the application
+  answers 404 for `/.env`
+- **WHEN** one request for `/.env` arrives
+- **THEN** it reaches the application and a subsequent request still reaches
+  the application instead of the engine
+
+#### Scenario: Invalid learn threshold is rejected
+
+- **GIVEN** `learnThreshold: -1`
+- **WHEN** the middleware is created
+- **THEN** creation fails with an error naming `learnThreshold`
 
 #### Scenario: Expired decision is learned again
 

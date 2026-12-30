@@ -11,11 +11,12 @@ routes.
 
 ## What Changes
 
-- Add an opt-in `learn` mode. While enabled, the first request for a matching
-  path is sent to the application and its response status is observed:
-  `404`/`410` marks the path as missing and arms trapping for subsequent
-  requests; every other status marks the path as application-owned and keeps
-  passing it through.
+- Add an opt-in `learn` mode. While enabled, requests for a matching path are
+  sent to the application and their response status is observed:
+  `learnThreshold` (default `2`) responses of `404`/`410` mark the path as
+  missing and arm trapping for subsequent requests; a single `404` does not arm
+  it. Every other status marks the path as application-owned and keeps passing
+  it through.
 - Learning is per method and path, so a GET-only probe cannot arm a path that
   the application serves for POST.
 - Learned decisions expire after `learnTTL` (default `24h`) and are re-learned
