@@ -83,15 +83,16 @@ Notes:
 
 ## Traefik configuration
 
-Static (published module, e.g. from the Traefik plugin catalog or Go module
-proxy; `version` is a git tag of this repository):
+Static (once the Traefik plugin catalog has indexed this repository — a root
+`.traefik.yml`, the `traefik-plugin` topic and a git tag are set; until then
+use local mode below):
 
 ```yaml
 experimental:
   plugins:
     agenttrap:
       moduleName: github.com/tilllt/agent-trap-traefik
-      version: v0.1.0
+      version: v0.1.1
 ```
 
 Static (local development; clone this repository into
@@ -200,5 +201,7 @@ go test -race ./...
   SIEM exports).
 - Held clients are rewritten to one maze entry path; the original path is not
   passed on to the engine.
+- Traefik's plugin catalog polls GitHub about once a day; until this repository
+  is indexed, install it in local mode (sources under `plugins-local/`).
 
 License: Apache-2.0.
