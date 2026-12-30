@@ -103,7 +103,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.crowdsec-bridge
-    image: agent-trap-crowdsec:0.2.2
+    image: agent-trap-crowdsec:0.2.3
     restart: unless-stopped
     environment:
       AGENT_TRAP_CROWDSEC_LISTEN: 0.0.0.0:8099

@@ -73,6 +73,12 @@ type Config struct {
 	// ExemptCookies: requests carrying any of these app cookies are never
 	// escalated (e.g. an authenticated session cookie).
 	ExemptCookies []string `json:"exemptCookies,omitempty"`
+	// Learn arms a trap path only after the application answers 404/410 for
+	// that method and path; anything else marks it app-owned. Default false.
+	Learn bool `json:"learn,omitempty"`
+	// LearnTTL bounds how long a learned path decision is kept. Default 24h.
+	LearnTTL string `json:"learnTTL,omitempty"`
+
 	// MaxSessions bounds the per-client state table. Default 10000.
 	MaxSessions int `json:"maxSessions,omitempty"`
 	// MaxInFlight bounds concurrent engine calls. Default 128.
@@ -92,6 +98,21 @@ type clientState struct {
 	holdUntil int64
 	misses    map[string]int64
 }
+
+type pathDecision uint8
+
+const (
+	pathUnknown pathDecision = iota
+	pathOwned
+	pathTrap
+)
+
+type learnEntry struct {
+	decision pathDecision
+	expires  int64
+}
+
+const maxLearnedPaths = 4096
 
 type plugin struct {
 	next         http.Handler
@@ -125,6 +146,11 @@ type plugin struct {
 	stateMu sync.Mutex
 	states  map[string]*clientState
 	nowFunc func() time.Time
+
+	learnOn  bool
+	learnTTL time.Duration
+	learnMu  sync.Mutex
+	learned  map[string]learnEntry
 }
 
 // New creates the middleware.
@@ -192,6 +218,18 @@ func New(ctx context.Context, next http.Handler, config *Config, name string) (h
 			return nil, fmt.Errorf("agent-trap: invalid pathsTimeout %q", config.PathsTimeout)
 		}
 		p.pathsTimeout = d
+	}
+	p.learnOn = config.Learn
+	p.learnTTL = 24 * time.Hour
+	if config.LearnTTL != "" {
+		d, err := time.ParseDuration(config.LearnTTL)
+		if err != nil || d <= 0 {
+			return nil, fmt.Errorf("agent-trap: invalid learnTTL %q", config.LearnTTL)
+		}
+		p.learnTTL = d
+	}
+	if p.learnOn {
+		p.learned = make(map[string]learnEntry)
 	}
 	p.refresh = 5 * time.Minute
 	if config.RefreshInterval != "" {
@@ -298,6 +336,15 @@ func (p *plugin) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	if req.Method == http.MethodOptions || p.isExcluded(path) {
 		p.next.ServeHTTP(rw, req)
 		return
+	}
+
+	if p.learnOn {
+		if re := p.currentRegex(); re != nil && re.MatchString(path) {
+			if p.learnDecision(req.Method, path) != pathTrap {
+				p.serveLearned(rw, req, path)
+				return
+			}
+		}
 	}
 
 	// Held clients see the maze instead of the application. A trap path keeps
@@ -701,6 +748,66 @@ func isAssetPath(path string) bool {
 
 // statusWriter records the status code while keeping streaming and upgrade
 // capabilities available to the next handler.
+// serveLearned passes a trap-candidate request to the application during
+// learning and records whether the path is app-owned or missing.
+func (p *plugin) serveLearned(rw http.ResponseWriter, req *http.Request, path string) {
+	sw := &statusWriter{ResponseWriter: rw}
+	p.next.ServeHTTP(sw, req)
+	status := sw.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	p.recordLearn(req.Method, path, status)
+}
+
+func learnKey(method, path string) string {
+	return method + "\x00" + path
+}
+
+func (p *plugin) learnDecision(method, path string) pathDecision {
+	key := learnKey(method, path)
+	now := p.nowFunc().UnixNano()
+	p.learnMu.Lock()
+	defer p.learnMu.Unlock()
+	e, ok := p.learned[key]
+	if !ok {
+		return pathUnknown
+	}
+	if e.expires <= now {
+		delete(p.learned, key)
+		return pathUnknown
+	}
+	return e.decision
+}
+
+func (p *plugin) recordLearn(method, path string, status int) {
+	decision := pathOwned
+	if status == http.StatusNotFound || status == http.StatusGone {
+		decision = pathTrap
+	}
+	key := learnKey(method, path)
+	now := p.nowFunc().UnixNano()
+	p.learnMu.Lock()
+	defer p.learnMu.Unlock()
+	if len(p.learned) >= maxLearnedPaths {
+		for k, v := range p.learned {
+			if v.expires <= now {
+				delete(p.learned, k)
+			}
+		}
+		if len(p.learned) >= maxLearnedPaths {
+			for k := range p.learned {
+				delete(p.learned, k)
+				break
+			}
+		}
+	}
+	p.learned[key] = learnEntry{
+		decision: decision,
+		expires:  now + int64(p.learnTTL),
+	}
+}
+
 type statusWriter struct {
 	http.ResponseWriter
 	status int

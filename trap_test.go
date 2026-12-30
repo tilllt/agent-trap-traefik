@@ -635,3 +635,177 @@ func TestStatusWriterKeepsFlusher(t *testing.T) {
 		t.Fatalf("origin handler did not run")
 	}
 }
+
+func TestLearnModeChecksAppBeforeTrapping(t *testing.T) {
+	engine := newEngineStub(t)
+	var originHits int32
+	origin := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&originHits, 1)
+		if r.URL.Path == "/admin" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "origin-admin")
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, "origin-404")
+	})
+	h := newMiddleware(t, &Config{
+		EngineURL: engine.server.URL,
+		TrapRegex: `^(?:/\.env|/admin)$`,
+		Learn:     true,
+		LearnTTL:  "1h",
+	}, origin)
+
+	// First /.env request goes to the app, sees 404, and arms the path.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://app.example/.env", nil))
+	if rec.Code != http.StatusNotFound || rec.Body.String() != "origin-404" {
+		t.Fatalf("first request: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+	if got := atomic.LoadInt32(&originHits); got != 1 {
+		t.Fatalf("origin hits after first request: %d", got)
+	}
+	if got := engine.count(); got != 0 {
+		t.Fatalf("engine calls after first request: %d", got)
+	}
+
+	// Second request is trapped.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://app.example/.env", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "engine-decoy" {
+		t.Fatalf("second request: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+	if got := atomic.LoadInt32(&originHits); got != 1 {
+		t.Fatalf("origin hits after armed request: %d", got)
+	}
+	if got := engine.count(); got != 1 {
+		t.Fatalf("engine calls after armed request: %d", got)
+	}
+
+	// /admin is owned by the app and must never be trapped.
+	for i := 0; i < 2; i++ {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://app.example/admin", nil))
+		if rec.Code != http.StatusOK || rec.Body.String() != "origin-admin" {
+			t.Fatalf("/admin request %d: code=%d body=%q", i, rec.Code, rec.Body.String())
+		}
+	}
+	if got := engine.count(); got != 1 {
+		t.Fatalf("engine calls after /admin: %d", got)
+	}
+	if got := atomic.LoadInt32(&originHits); got != 3 {
+		t.Fatalf("origin hits after /admin: %d", got)
+	}
+}
+
+func TestLearnModeIsMethodSpecific(t *testing.T) {
+	engine := newEngineStub(t)
+	var originHits int32
+	origin := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&originHits, 1)
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "post-ok")
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, "get-404")
+	})
+	h := newMiddleware(t, &Config{
+		EngineURL: engine.server.URL,
+		TrapRegex: `^/admin$`,
+		Learn:     true,
+	}, origin)
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://app.example/admin", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("first GET: code=%d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://app.example/admin", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "engine-decoy" {
+		t.Fatalf("second GET: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+	for i := 0; i < 2; i++ {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://app.example/admin", nil))
+		if rec.Code != http.StatusOK || rec.Body.String() != "post-ok" {
+			t.Fatalf("POST %d: code=%d body=%q", i, rec.Code, rec.Body.String())
+		}
+	}
+	if got := engine.count(); got != 1 {
+		t.Fatalf("engine calls: %d", got)
+	}
+	if got := atomic.LoadInt32(&originHits); got != 3 {
+		t.Fatalf("origin hits: %d", got)
+	}
+}
+
+func TestLearnModeTTLRechecksPath(t *testing.T) {
+	engine := newEngineStub(t)
+	var originHits int32
+	var originStatus int32 = http.StatusNotFound
+	origin := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&originHits, 1)
+		code := int(atomic.LoadInt32(&originStatus))
+		w.WriteHeader(code)
+		if code == http.StatusOK {
+			_, _ = io.WriteString(w, "app-now-owns")
+			return
+		}
+		_, _ = io.WriteString(w, "missing")
+	})
+	h := newMiddleware(t, &Config{
+		EngineURL: engine.server.URL,
+		TrapRegex: `^/\.env$`,
+		Learn:     true,
+		LearnTTL:  "10s",
+	}, origin)
+	p := h.(*plugin)
+	now := time.Unix(1700000000, 0)
+	p.nowFunc = func() time.Time { return now }
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://app.example/.env", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("learn request: code=%d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://app.example/.env", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "engine-decoy" {
+		t.Fatalf("armed request: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+
+	atomic.StoreInt32(&originStatus, http.StatusOK)
+	now = now.Add(11 * time.Second)
+	for i := 0; i < 2; i++ {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://app.example/.env", nil))
+		if rec.Code != http.StatusOK || rec.Body.String() != "app-now-owns" {
+			t.Fatalf("expired request %d: code=%d body=%q", i, rec.Code, rec.Body.String())
+		}
+	}
+	if got := engine.count(); got != 1 {
+		t.Fatalf("engine calls: %d", got)
+	}
+	if got := atomic.LoadInt32(&originHits); got != 3 {
+		t.Fatalf("origin hits: %d", got)
+	}
+}
+
+func TestLearnTTLValidation(t *testing.T) {
+	engine := newEngineStub(t)
+	var hits int32
+	for _, ttl := range []string{"soon", "0s", "-1s"} {
+		_, err := New(context.Background(), originOK("ok", &hits), &Config{
+			EngineURL: engine.server.URL,
+			TrapRegex: `^/\.env$`,
+			Learn:     true,
+			LearnTTL:  ttl,
+		}, "agenttrap")
+		if err == nil || !strings.Contains(err.Error(), "learnTTL") {
+			t.Fatalf("learnTTL %q: err=%v", ttl, err)
+		}
+	}
+}

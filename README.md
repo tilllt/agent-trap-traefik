@@ -41,6 +41,15 @@ serves. The plugin therefore does **not** read paths from Traefik. Instead:
 4. `excludePaths` in the middleware always win (defaults: ACME
    `/.well-known/acme-challenge/*` and `/healthz`).
 
+For extra safety, enable `learn: true`: the first request for a method/path that
+matches the trap regex is passed to the application and its status is observed.
+`404`/`410` marks the path as missing and arms it for later requests; every other
+status marks it app-owned and keeps passing it through. Decisions are
+per-method, expire after `learnTTL` (default `24h`, then re-learned), and are
+kept in a bounded in-memory map (4096 entries). This covers newly added app
+routes and failed engine probes without restarting; it is off by default so
+existing deployments keep their immediate-trap behaviour.
+
 See `openspec/specs/traefik-middleware/spec.md` for the plugin's requirements.
 
 ## Configuration
@@ -65,6 +74,8 @@ exemptCookies: ['session'] # never escalate these sessions
 maxSessions: 10000
 maxInFlight: 128
 maxRequestBody: 1048576
+learn: false # verify a trap-candidate path against the app before trapping it
+learnTTL: 24h # re-learn app-owned/missing decisions after this long
 ```
 
 Notes:
@@ -98,7 +109,7 @@ experimental:
   plugins:
     agenttrap:
       moduleName: github.com/tilllt/agent-trap-traefik
-      version: v0.2.2
+      version: v0.2.3
 ```
 
 Static (local development; clone this repository into
