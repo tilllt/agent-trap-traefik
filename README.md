@@ -98,7 +98,7 @@ experimental:
   plugins:
     agenttrap:
       moduleName: github.com/tilllt/agent-trap-traefik
-      version: v0.2.1
+      version: v0.2.2
 ```
 
 Static (local development; clone this repository into
@@ -193,7 +193,8 @@ docker build -f Dockerfile.crowdsec-bridge -t agent-trap-crowdsec .
 | `AGENT_TRAP_CROWDSEC_LAPI_URL`                  | `http://127.0.0.1:8080` | CrowdSec Local API                                                      |
 | `AGENT_TRAP_CROWDSEC_MACHINE_ID`                | required                | CrowdSec machine login                                                  |
 | `AGENT_TRAP_CROWDSEC_PASSWORD`                  | required                | CrowdSec machine password                                               |
-| `AGENT_TRAP_CROWDSEC_WEBHOOK_SECRET`            | empty                   | Verify `X-Agent-Trap-Signature` (must match the engine's webhook secret) |
+| `AGENT_TRAP_CROWDSEC_WEBHOOK_SECRET`            | empty                   | Verify `X-Agent-Trap-Signature` (must match the engine's webhook secret); **required** unless `AGENT_TRAP_CROWDSEC_DRY_RUN=true` |
+| `AGENT_TRAP_CROWDSEC_NEVER_BAN`                 | empty                   | CSV of IPs/CIDRs that must never receive a decision (e.g. CDN/proxy egress ranges, own monitors) |
 | `AGENT_TRAP_CROWDSEC_CATEGORIES`                | `ai-agent`              | CSV of triggering categories (e.g. `ai-agent,scanner`)                  |
 | `AGENT_TRAP_CROWDSEC_MIN_CONFIDENCE`            | `medium`                | `low`, `medium` or `high`                                               |
 | `AGENT_TRAP_CROWDSEC_TYPE`                      | `ban`                   | CrowdSec decision type (`ban`, `captcha`, ...)                          |
@@ -247,7 +248,41 @@ and the configured type/duration. In `cscli decisions list` this appears as
 `Source: agent-trap`, `Reason: agent-trap/ai-agent`, `Action: ban`. Private and
 loopback IPs are ignored by default; repeated alerts for one IP within the
 dedupe window are skipped; a Local API failure returns `502` and releases the
-dedupe slot so the next delivery can retry.
+dedupe slot so the next delivery can retry. A retry that arrives while the
+first Local API call for that IP is still running receives `503` with
+`Retry-After` (not `200 deduplicated`), and the Local API call budget is 4s,
+below the engine's 5s webhook timeout, so a failed first call cannot swallow a
+retry.
+
+The webhook secret is mandatory unless dry-run is on: without it, anyone who
+can reach `/hook` could get arbitrary public IPs banned. The bridge rejects the
+configuration at startup when the secret is missing outside dry-run.
+
+### Ban cost and keeping trap paths reachable
+
+A ban ends the agent's session. If the bouncer also covers the trap paths, the
+agent stops spending tokens on decoys and its 403/connection failure tells it
+that it was caught. That is the right trade-off when the goal is to stop the
+agent. If the goal is deception-first (keep the agent busy on fake paths),
+keep trap paths reachable:
+
+- With a Traefik-level CrowdSec bouncer middleware, attach it to the app router
+  **after** `agenttrap` in the middleware chain:
+  `middlewares: [agenttrap, crowdsec-bouncer]`. On a trap path (and for a held
+  client's maze requests) `agenttrap` answers directly and does not call the
+  next middleware, so those requests never reach the bouncer; normal app
+  requests continue through it and are blocked. Do not place the bouncer in an
+  entryPoint default chain ahead of router middlewares, or configure equivalent
+  path exclusions there.
+- A host firewall bouncer (iptables/nftables) blocks by IP/port before Traefik
+  and cannot distinguish trap paths. It therefore blocks trap traffic too; use
+  a middleware-level bouncer if trap paths must stay reachable.
+- Regardless of bouncer placement, list known proxy/CDN egress ranges and your
+  own infrastructure in `AGENT_TRAP_CROWDSEC_NEVER_BAN` (for example
+  `AGENT_TRAP_CROWDSEC_NEVER_BAN=203.0.113.10,198.51.100.0/24`). If Traefik is
+  behind a CDN or misconfigured proxy, the engine may see the proxy's address
+  as the client; without a never-ban list, a decision would hit real visitors
+  behind that proxy.
 
 Notes:
 

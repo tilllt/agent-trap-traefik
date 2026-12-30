@@ -19,7 +19,23 @@ import (
 const (
 	maxWebhookBody = 1 << 20
 	decisionOrigin = "agent-trap"
-	lapiCallBudget = 15 * time.Second
+	// lapiCallBudget stays below the engine's 5s webhook timeout, so the
+	// bridge answers before the engine retries and a retry cannot observe a
+	// stale in-flight call as "deduplicated".
+	lapiCallBudget = 4 * time.Second
+)
+
+type claimState struct {
+	inFlight  bool
+	decidedAt time.Time
+}
+
+type claimResult int
+
+const (
+	claimClaimed claimResult = iota
+	claimBusy
+	claimDeduplicated
 )
 
 type alertInfo struct {
@@ -39,13 +55,14 @@ type webhookEvent struct {
 
 // Bridge is the HTTP handler for agent-trap webhook deliveries.
 type Bridge struct {
-	cfg  Config
-	lapi *lapiClient
-	log  *slog.Logger
-	now  func() time.Time
+	cfg      Config
+	lapi     *lapiClient
+	log      *slog.Logger
+	now      func() time.Time
+	neverBan []netip.Prefix
 
 	mu      sync.Mutex
-	decided map[string]time.Time
+	decided map[string]claimState
 }
 
 // New validates the configuration and builds a bridge.
@@ -56,13 +73,21 @@ func New(cfg Config, log *slog.Logger) (*Bridge, error) {
 	if log == nil {
 		log = slog.Default()
 	}
+	neverBan, err := parseNeverBan(cfg.NeverBan)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.DryRun && strings.TrimSpace(cfg.WebhookSecret) == "" {
+		log.Warn("dry-run: webhook signature verification disabled because no secret is configured")
+	}
 	now := time.Now
 	return &Bridge{
-		cfg:     cfg,
-		lapi:    newLAPIClient(cfg.LAPIURL, cfg.MachineID, cfg.Password, now),
-		log:     log,
-		now:     now,
-		decided: make(map[string]time.Time),
+		cfg:      cfg,
+		lapi:     newLAPIClient(cfg.LAPIURL, cfg.MachineID, cfg.Password, now),
+		log:      log,
+		now:      now,
+		neverBan: neverBan,
+		decided:  make(map[string]claimState),
 	}, nil
 }
 
@@ -123,12 +148,24 @@ func (b *Bridge) handleHook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !b.claim(decision.Value) {
+	switch b.claim(decision.Value) {
+	case claimBusy:
+		// The engine times out and retries; never answer 200/deduplicated
+		// while a call for this IP is still in flight, or a failed first call
+		// would lose the retry.
+		w.Header().Set("Retry-After", "1")
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"accepted": false,
+			"error":    "decision in flight, retry",
+		})
+		return
+	case claimDeduplicated:
 		writeJSON(w, http.StatusOK, map[string]any{"accepted": false, "skipped": "deduplicated"})
 		return
 	}
 
 	if b.cfg.DryRun {
+		b.commit(decision.Value)
 		b.log.Info("dry-run: would create CrowdSec decision",
 			"ip", decision.Value, "category", category,
 			"type", decision.Type, "duration", decision.Duration,
@@ -147,6 +184,7 @@ func (b *Bridge) handleHook(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "crowdsec unavailable"})
 		return
 	}
+	b.commit(decision.Value)
 	b.log.Info("CrowdSec decision created",
 		"ip", decision.Value, "category", category,
 		"type", decision.Type, "duration", decision.Duration,
@@ -186,6 +224,9 @@ func (b *Bridge) decisionFor(ev webhookEvent) (Decision, string, string) {
 		return Decision{}, "", "invalid IP"
 	}
 	addr = addr.Unmap()
+	if b.neverBanned(addr) {
+		return Decision{}, "", "never-ban list"
+	}
 	if !b.cfg.AllowPrivateIPs && !isPublicAddr(addr) {
 		return Decision{}, "", "non-public IP"
 	}
@@ -197,6 +238,15 @@ func (b *Bridge) decisionFor(ev webhookEvent) (Decision, string, string) {
 		Scenario: decisionOrigin + "/" + category,
 		Origin:   decisionOrigin,
 	}, category, ""
+}
+
+func (b *Bridge) neverBanned(addr netip.Addr) bool {
+	for _, prefix := range b.neverBan {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *Bridge) categoryAllowed(category string) bool {
@@ -228,33 +278,41 @@ func isPublicAddr(a netip.Addr) bool {
 	return !a.IsLinkLocalUnicast() && !a.IsLinkLocalMulticast()
 }
 
-// claim records an IP for the dedupe window. It returns false when the IP is
-// already inside its window or another decision is in flight.
-func (b *Bridge) claim(ip string) bool {
-	if b.cfg.DedupeWindow <= 0 {
-		return true
-	}
+// claim reserves an IP for one in-flight Local API call. A second delivery
+// while that call runs gets claimBusy (503), so the engine keeps retrying
+// instead of receiving a false "deduplicated" success. Only a completed
+// decision starts the dedupe window.
+func (b *Bridge) claim(ip string) claimResult {
 	now := b.now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if len(b.decided) > 10000 {
-		for k, t := range b.decided {
-			if now.Sub(t) >= b.cfg.DedupeWindow {
+		for k, st := range b.decided {
+			if !st.inFlight && (b.cfg.DedupeWindow <= 0 || now.Sub(st.decidedAt) >= b.cfg.DedupeWindow) {
 				delete(b.decided, k)
 			}
 		}
 	}
-	if t, ok := b.decided[ip]; ok && now.Sub(t) < b.cfg.DedupeWindow {
-		return false
+	if st, ok := b.decided[ip]; ok {
+		if st.inFlight {
+			return claimBusy
+		}
+		if b.cfg.DedupeWindow > 0 && now.Sub(st.decidedAt) < b.cfg.DedupeWindow {
+			return claimDeduplicated
+		}
 	}
-	b.decided[ip] = now
-	return true
+	b.decided[ip] = claimState{inFlight: true}
+	return claimClaimed
+}
+
+// commit marks a decision as completed and starts its dedupe window.
+func (b *Bridge) commit(ip string) {
+	b.mu.Lock()
+	b.decided[ip] = claimState{decidedAt: b.now()}
+	b.mu.Unlock()
 }
 
 func (b *Bridge) release(ip string) {
-	if b.cfg.DedupeWindow <= 0 {
-		return
-	}
 	b.mu.Lock()
 	delete(b.decided, ip)
 	b.mu.Unlock()

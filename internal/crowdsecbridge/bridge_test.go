@@ -26,6 +26,8 @@ type fakeLAPI struct {
 	loginStatus  int
 	alertStatus  int
 	rejectFirst  bool
+	startAlert   chan struct{}
+	releaseAlert chan struct{}
 }
 
 func (f *fakeLAPI) handler() http.Handler {
@@ -61,7 +63,22 @@ func (f *fakeLAPI) handler() http.Handler {
 		call := f.alertCalls
 		status := f.alertStatus
 		rejectFirst := f.rejectFirst
+		started := f.startAlert
+		release := f.releaseAlert
 		f.mu.Unlock()
+		if started != nil {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+		}
+		if release != nil {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+		}
 		f.mu.Lock()
 		f.alertAuths = append(f.alertAuths, r.Header.Get("Authorization"))
 		f.mu.Unlock()
@@ -99,6 +116,8 @@ func (f *fakeLAPI) snapshot() (logins, alertCalls int, alerts []alertPayload, au
 	return f.logins, f.alertCalls, append([]alertPayload(nil), f.alerts...), append([]string(nil), f.alertAuths...)
 }
 
+const testWebhookSecret = "test-webhook-secret"
+
 func newTestBridge(t *testing.T, f *fakeLAPI, mutate func(*Config)) *Bridge {
 	t.Helper()
 	srv := httptest.NewServer(f.handler())
@@ -108,6 +127,7 @@ func newTestBridge(t *testing.T, f *fakeLAPI, mutate func(*Config)) *Bridge {
 		LAPIURL:          srv.URL,
 		MachineID:        "agent-trap",
 		Password:         "pw",
+		WebhookSecret:    testWebhookSecret,
 		Categories:       []string{"ai-agent"},
 		MinConfidence:    "medium",
 		DecisionType:     "ban",
@@ -147,8 +167,17 @@ func postEvent(t *testing.T, h http.Handler, ev any, headers map[string]string) 
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	req := httptest.NewRequest(http.MethodPost, "http://bridge.test/hook", bytes.NewReader(body))
+	sendHeaders := make(map[string]string, len(headers)+2)
 	for k, v := range headers {
+		sendHeaders[k] = v
+	}
+	if _, set := sendHeaders["X-Agent-Trap-Signature"]; !set {
+		ts := time.Now().Unix()
+		sendHeaders["X-Agent-Trap-Timestamp"] = fmt.Sprint(ts)
+		sendHeaders["X-Agent-Trap-Signature"] = sign(testWebhookSecret, ts, body)
+	}
+	req := httptest.NewRequest(http.MethodPost, "http://bridge.test/hook", bytes.NewReader(body))
+	for k, v := range sendHeaders {
 		req.Header.Set(k, v)
 	}
 	rec := httptest.NewRecorder()
@@ -279,7 +308,7 @@ func TestWebhookSignature(t *testing.T) {
 	body, _ := json.Marshal(ev)
 	now := time.Now().Unix()
 
-	if rec := postEvent(t, b.Handler(), ev, nil); rec.Code != http.StatusUnauthorized {
+	if rec := postEvent(t, b.Handler(), ev, map[string]string{"X-Agent-Trap-Signature": ""}); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("unsigned status = %d", rec.Code)
 	}
 	if rec := postEvent(t, b.Handler(), ev, map[string]string{
@@ -308,7 +337,7 @@ func TestWebhookSignature(t *testing.T) {
 
 func TestDedupeWindow(t *testing.T) {
 	f := &fakeLAPI{}
-	b := newTestBridge(t, f, nil)
+	b := newTestBridge(t, f, func(c *Config) { c.DedupeWindow = 10 * time.Second })
 	clock := time.Now()
 	b.now = func() time.Time { return clock }
 	b.lapi.now = b.now
@@ -321,15 +350,15 @@ func TestDedupeWindow(t *testing.T) {
 	if rec.Code != http.StatusOK || !containsAll(rec.Body.String(), "deduplicated") {
 		t.Fatalf("second status = %d body=%s", rec.Code, rec.Body.String())
 	}
-	clock = clock.Add(4 * time.Minute)
+	clock = clock.Add(8 * time.Second)
 	if rec := postEvent(t, b.Handler(), ev, nil); rec.Code != http.StatusOK {
-		t.Fatalf("inside window status = %d", rec.Code)
+		t.Fatalf("inside window status = %d body=%s", rec.Code, rec.Body.String())
 	}
 	// Another IP is not blocked by the first IP's window.
 	if rec := postEvent(t, b.Handler(), classifiedEvent("203.0.113.13", "ai-agent", "high", ""), nil); rec.Code != http.StatusAccepted {
 		t.Fatalf("different ip status = %d", rec.Code)
 	}
-	clock = clock.Add(time.Minute)
+	clock = clock.Add(3 * time.Second)
 	if rec := postEvent(t, b.Handler(), ev, nil); rec.Code != http.StatusAccepted {
 		t.Fatalf("after window status = %d body=%s", rec.Code, rec.Body.String())
 	}
@@ -374,6 +403,151 @@ func TestFailedDecisionReleasesDedupe(t *testing.T) {
 	}
 }
 
+func TestWebhookSecretRequiredUnlessDryRun(t *testing.T) {
+	cfg := Config{
+		ListenAddr:       "127.0.0.1:0",
+		LAPIURL:          "http://127.0.0.1:1",
+		MachineID:        "agent-trap",
+		Password:         "pw",
+		Categories:       []string{"ai-agent"},
+		MinConfidence:    "medium",
+		DecisionType:     "ban",
+		DecisionDuration: "4h",
+		DedupeWindow:     5 * time.Minute,
+	}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("configuration without webhook secret accepted outside dry-run")
+	}
+	cfg.DryRun = true
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("dry-run without webhook secret rejected: %v", err)
+	}
+	if _, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil))); err != nil {
+		t.Fatalf("New dry-run: %v", err)
+	}
+}
+
+func TestNeverBanList(t *testing.T) {
+	f := &fakeLAPI{}
+	b := newTestBridge(t, f, func(c *Config) {
+		c.AllowPrivateIPs = true
+		c.NeverBan = []string{"203.0.113.0/24", "198.51.100.7", "2001:db8::/32"}
+	})
+	cases := []struct {
+		name    string
+		ip      string
+		allowed bool
+	}{
+		{"cidr membership", "203.0.113.5", false},
+		{"outside cidr", "203.0.114.5", true},
+		{"single ip", "198.51.100.7", false},
+		{"ipv6 cidr", "2001:db8::1", false},
+		{"mapped v4 in cidr", "::ffff:203.0.113.5", false},
+		{"private allowed and not listed", "10.1.2.3", true},
+	}
+	accepted := 0
+	for _, tc := range cases {
+		rec := postEvent(t, b.Handler(), classifiedEvent(tc.ip, "ai-agent", "high", ""), nil)
+		if tc.allowed {
+			accepted++
+			if rec.Code != http.StatusAccepted {
+				t.Errorf("%s: status = %d body=%s", tc.name, rec.Code, rec.Body.String())
+			}
+			continue
+		}
+		if rec.Code != http.StatusOK || !containsAll(rec.Body.String(), "never-ban list") {
+			t.Errorf("%s: status = %d body=%s", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+	if _, _, alerts, _ := f.snapshot(); len(alerts) != accepted {
+		t.Fatalf("alerts = %d, want %d", len(alerts), accepted)
+	}
+
+	bad := Config{
+		ListenAddr:       "127.0.0.1:0",
+		LAPIURL:          "http://127.0.0.1:1",
+		MachineID:        "agent-trap",
+		Password:         "pw",
+		WebhookSecret:    "secret",
+		Categories:       []string{"ai-agent"},
+		MinConfidence:    "medium",
+		DecisionType:     "ban",
+		DecisionDuration: "4h",
+		DedupeWindow:     time.Minute,
+		NeverBan:         []string{"203.0.113.0/33"},
+	}
+	if err := bad.Validate(); err == nil {
+		t.Fatal("invalid never-ban CIDR accepted")
+	}
+}
+
+func TestLAPIBudgetBelowEngineWebhookTimeout(t *testing.T) {
+	// The engine's webhook timeout is 5s; the bridge must finish (or fail)
+	// before the engine retries.
+	if lapiCallBudget >= 5*time.Second {
+		t.Fatalf("lapiCallBudget = %s, must be below 5s", lapiCallBudget)
+	}
+}
+
+func TestInFlightReturns503AndRetryWorks(t *testing.T) {
+	start := make(chan struct{}, 1)
+	release := make(chan struct{})
+	f := &fakeLAPI{
+		startAlert:   start,
+		releaseAlert: release,
+		alertStatus:  http.StatusInternalServerError,
+	}
+	b := newTestBridge(t, f, nil)
+	ev := classifiedEvent("203.0.113.20", "ai-agent", "high", "")
+	body, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	ts := time.Now().Unix()
+	firstDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		req := httptest.NewRequest(http.MethodPost, "http://bridge.test/hook", bytes.NewReader(body))
+		req.Header.Set("X-Agent-Trap-Timestamp", fmt.Sprint(ts))
+		req.Header.Set("X-Agent-Trap-Signature", sign(testWebhookSecret, ts, body))
+		rec := httptest.NewRecorder()
+		b.Handler().ServeHTTP(rec, req)
+		firstDone <- rec
+	}()
+	select {
+	case <-start:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first LAPI call did not start")
+	}
+
+	retry := postEvent(t, b.Handler(), ev, nil)
+	if retry.Code != http.StatusServiceUnavailable {
+		t.Fatalf("in-flight status = %d body=%s", retry.Code, retry.Body.String())
+	}
+	if retry.Header().Get("Retry-After") == "" {
+		t.Fatal("in-flight response is missing Retry-After")
+	}
+
+	close(release)
+	var first *httptest.ResponseRecorder
+	select {
+	case first = <-firstDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first request did not finish")
+	}
+	if first.Code != http.StatusBadGateway {
+		t.Fatalf("failed first call status = %d body=%s", first.Code, first.Body.String())
+	}
+
+	f.setAlertStatus(0)
+	final := postEvent(t, b.Handler(), ev, nil)
+	if final.Code != http.StatusAccepted {
+		t.Fatalf("retry after failure status = %d body=%s", final.Code, final.Body.String())
+	}
+	if _, _, alerts, _ := f.snapshot(); len(alerts) != 1 {
+		t.Fatalf("alerts = %d, want 1", len(alerts))
+	}
+}
+
 func TestDryRunDoesNotCallLAPI(t *testing.T) {
 	f := &fakeLAPI{}
 	b := newTestBridge(t, f, func(c *Config) { c.DryRun = true })
@@ -401,7 +575,11 @@ func TestBadRequestsAndHealth(t *testing.T) {
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("GET /hook = %d", rec.Code)
 	}
-	req := httptest.NewRequest(http.MethodPost, "http://bridge.test/hook", bytes.NewReader([]byte("{not json")))
+	badBody := []byte("{not json")
+	ts := time.Now().Unix()
+	req := httptest.NewRequest(http.MethodPost, "http://bridge.test/hook", bytes.NewReader(badBody))
+	req.Header.Set("X-Agent-Trap-Timestamp", fmt.Sprint(ts))
+	req.Header.Set("X-Agent-Trap-Signature", sign(testWebhookSecret, ts, badBody))
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
@@ -411,8 +589,9 @@ func TestBadRequestsAndHealth(t *testing.T) {
 
 func TestFromEnv(t *testing.T) {
 	env := map[string]string{
-		"AGENT_TRAP_CROWDSEC_MACHINE_ID": "agent-trap",
-		"AGENT_TRAP_CROWDSEC_PASSWORD":   "pw",
+		"AGENT_TRAP_CROWDSEC_MACHINE_ID":     "agent-trap",
+		"AGENT_TRAP_CROWDSEC_PASSWORD":       "pw",
+		"AGENT_TRAP_CROWDSEC_WEBHOOK_SECRET": "webhook-secret",
 	}
 	cfg, err := FromEnv(func(k string) string { return env[k] })
 	if err != nil {
@@ -421,7 +600,8 @@ func TestFromEnv(t *testing.T) {
 	if cfg.ListenAddr != "127.0.0.1:8099" || cfg.LAPIURL != "http://127.0.0.1:8080" ||
 		cfg.DecisionType != "ban" || cfg.DecisionDuration != "4h" ||
 		cfg.DedupeWindow != 5*time.Minute || cfg.MinConfidence != "medium" ||
-		len(cfg.Categories) != 1 || cfg.Categories[0] != "ai-agent" {
+		len(cfg.Categories) != 1 || cfg.Categories[0] != "ai-agent" ||
+		len(cfg.NeverBan) != 0 {
 		t.Fatalf("defaults = %+v", cfg)
 	}
 
@@ -434,6 +614,7 @@ func TestFromEnv(t *testing.T) {
 	env["AGENT_TRAP_CROWDSEC_ALLOW_PRIVATE_IPS"] = "1"
 	env["AGENT_TRAP_CROWDSEC_WEBHOOK_SECRET"] = "secret"
 	env["AGENT_TRAP_CROWDSEC_LISTEN"] = "0.0.0.0:9999"
+	env["AGENT_TRAP_CROWDSEC_NEVER_BAN"] = "203.0.113.0/24, 198.51.100.7, 2001:db8::/32"
 	cfg, err = FromEnv(func(k string) string { return env[k] })
 	if err != nil {
 		t.Fatalf("FromEnv full: %v", err)
@@ -441,11 +622,29 @@ func TestFromEnv(t *testing.T) {
 	if len(cfg.Categories) != 2 || cfg.Categories[1] != "scanner" || cfg.MinConfidence != "high" ||
 		cfg.DecisionType != "captcha" || cfg.DecisionDuration != "30m" ||
 		cfg.DedupeWindow != 2*time.Minute || !cfg.DryRun || !cfg.AllowPrivateIPs ||
-		cfg.WebhookSecret != "secret" || cfg.ListenAddr != "0.0.0.0:9999" {
+		cfg.WebhookSecret != "secret" || cfg.ListenAddr != "0.0.0.0:9999" ||
+		len(cfg.NeverBan) != 3 || cfg.NeverBan[0] != "203.0.113.0/24" ||
+		cfg.NeverBan[1] != "198.51.100.7" || cfg.NeverBan[2] != "2001:db8::/32" {
 		t.Fatalf("parsed = %+v", cfg)
 	}
 
-	bad := map[string]string{"AGENT_TRAP_CROWDSEC_MACHINE_ID": "m"}
+	missing := map[string]string{
+		"AGENT_TRAP_CROWDSEC_MACHINE_ID": "m",
+		"AGENT_TRAP_CROWDSEC_PASSWORD":   "pw",
+	}
+	if _, err := FromEnv(func(k string) string { return missing[k] }); err == nil {
+		t.Fatal("missing webhook secret accepted without dry-run")
+	}
+	missing["AGENT_TRAP_CROWDSEC_DRY_RUN"] = "true"
+	if _, err := FromEnv(func(k string) string { return missing[k] }); err != nil {
+		t.Fatalf("dry-run without webhook secret rejected: %v", err)
+	}
+	delete(missing, "AGENT_TRAP_CROWDSEC_DRY_RUN")
+
+	bad := map[string]string{
+		"AGENT_TRAP_CROWDSEC_MACHINE_ID":     "m",
+		"AGENT_TRAP_CROWDSEC_WEBHOOK_SECRET": "secret",
+	}
 	if _, err := FromEnv(func(k string) string { return bad[k] }); err == nil {
 		t.Fatal("missing password accepted")
 	}
@@ -458,5 +657,10 @@ func TestFromEnv(t *testing.T) {
 	bad["AGENT_TRAP_CROWDSEC_DRY_RUN"] = "maybe"
 	if _, err := FromEnv(func(k string) string { return bad[k] }); err == nil {
 		t.Fatal("invalid bool accepted")
+	}
+	delete(bad, "AGENT_TRAP_CROWDSEC_DRY_RUN")
+	bad["AGENT_TRAP_CROWDSEC_NEVER_BAN"] = "not-an-ip"
+	if _, err := FromEnv(func(k string) string { return bad[k] }); err == nil {
+		t.Fatal("invalid never-ban entry accepted")
 	}
 }

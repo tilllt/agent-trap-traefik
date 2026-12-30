@@ -103,7 +103,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.crowdsec-bridge
-    image: agent-trap-crowdsec:0.2.0
+    image: agent-trap-crowdsec:0.2.2
     restart: unless-stopped
     environment:
       AGENT_TRAP_CROWDSEC_LISTEN: 0.0.0.0:8099
@@ -113,6 +113,7 @@ services:
       AGENT_TRAP_CROWDSEC_WEBHOOK_SECRET: "${AGENT_TRAP_CROWDSEC_WEBHOOK_SECRET:?copy examples/stack/.env.example to .env and set the webhook secret}"
       AGENT_TRAP_CROWDSEC_CATEGORIES: ai-agent
       AGENT_TRAP_CROWDSEC_MIN_CONFIDENCE: medium
+      AGENT_TRAP_CROWDSEC_NEVER_BAN: "${AGENT_TRAP_CROWDSEC_NEVER_BAN:-}"
       AGENT_TRAP_CROWDSEC_TYPE: ban
       AGENT_TRAP_CROWDSEC_DURATION: 4h
       AGENT_TRAP_CROWDSEC_DEDUPE: 5m

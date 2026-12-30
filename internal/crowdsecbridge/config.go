@@ -3,6 +3,7 @@ package crowdsecbridge
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -17,7 +18,8 @@ type Config struct {
 	// MachineID and Password are CrowdSec machine credentials that may create alerts/decisions.
 	MachineID string
 	Password  string
-	// WebhookSecret verifies X-Agent-Trap-Signature on deliveries. Optional, but recommended.
+	// WebhookSecret verifies X-Agent-Trap-Signature on deliveries. Required
+	// unless DryRun is enabled, in which case an empty secret is allowed.
 	WebhookSecret string
 	// Categories of classified sessions that trigger a decision. Default: ai-agent.
 	Categories []string
@@ -33,6 +35,9 @@ type Config struct {
 	DryRun bool
 	// AllowPrivateIPs lets private/loopback addresses trigger decisions. Default false.
 	AllowPrivateIPs bool
+	// NeverBan lists IP addresses or CIDR prefixes that must never receive a
+	// decision (for example proxy/CDN addresses or your own infrastructure).
+	NeverBan []string
 }
 
 var knownCategories = map[string]bool{
@@ -54,6 +59,11 @@ func FromEnv(getenv func(string) string) (Config, error) {
 		MinConfidence:    get("AGENT_TRAP_CROWDSEC_MIN_CONFIDENCE"),
 		DecisionType:     get("AGENT_TRAP_CROWDSEC_TYPE"),
 		DecisionDuration: get("AGENT_TRAP_CROWDSEC_DURATION"),
+	}
+	for _, entry := range strings.Split(get("AGENT_TRAP_CROWDSEC_NEVER_BAN"), ",") {
+		if entry = strings.TrimSpace(entry); entry != "" {
+			cfg.NeverBan = append(cfg.NeverBan, entry)
+		}
 	}
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = "127.0.0.1:8099"
@@ -132,6 +142,12 @@ func (c Config) Validate() error {
 	if c.Password == "" {
 		return errors.New("CrowdSec machine password is required (AGENT_TRAP_CROWDSEC_PASSWORD)")
 	}
+	if strings.TrimSpace(c.WebhookSecret) == "" && !c.DryRun {
+		return errors.New("webhook secret is required unless dry-run is enabled (AGENT_TRAP_CROWDSEC_WEBHOOK_SECRET)")
+	}
+	if _, err := parseNeverBan(c.NeverBan); err != nil {
+		return err
+	}
 	if len(c.Categories) == 0 {
 		return errors.New("at least one category is required")
 	}
@@ -156,4 +172,31 @@ func (c Config) Validate() error {
 		return errors.New("dedupe window must not be negative")
 	}
 	return nil
+}
+
+// parseNeverBan parses single addresses and CIDR prefixes into normalized
+// prefixes. IPv4-mapped IPv6 addresses are unmapped to IPv4.
+func parseNeverBan(entries []string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, raw := range entries {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if strings.Contains(raw, "/") {
+			p, err := netip.ParsePrefix(raw)
+			if err != nil {
+				return nil, fmt.Errorf("AGENT_TRAP_CROWDSEC_NEVER_BAN: invalid CIDR %q", raw)
+			}
+			out = append(out, p.Masked())
+			continue
+		}
+		addr, err := netip.ParseAddr(raw)
+		if err != nil {
+			return nil, fmt.Errorf("AGENT_TRAP_CROWDSEC_NEVER_BAN: invalid IP or CIDR %q", raw)
+		}
+		addr = addr.Unmap()
+		out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	return out, nil
 }
